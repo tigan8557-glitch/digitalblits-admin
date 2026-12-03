@@ -15,6 +15,34 @@ const Admin = mongoose.models.Admin || mongoose.model('Admin', new mongoose.Sche
     token: String
 }, { collection: 'admin' }));
 
+// Store each admin login separately so logging in on another device/browser
+// does not invalidate existing admin sessions.
+const AdminSession = mongoose.models.AdminSession || mongoose.model('AdminSession', new mongoose.Schema({
+    adminId: {
+        type: mongoose.Schema.Types.ObjectId,
+        required: true,
+        index: true
+    },
+    tokenHash: {
+        type: String,
+        required: true,
+        unique: true
+    },
+    createdAt: {
+        type: Date,
+        default: Date.now
+    },
+    expiresAt: {
+        type: Date,
+        required: true,
+        index: { expires: 0 }
+    }
+}, { collection: 'admin_sessions' }));
+
+function hashAdminToken(token) {
+    return crypto.createHash('sha256').update(token).digest('hex');
+}
+
 const User = mongoose.models.User || mongoose.model('User', new mongoose.Schema({}, { collection: 'users', strict: false }));
 const Product = mongoose.models.Product || mongoose.model('Product', new mongoose.Schema({}, { collection: 'products', strict: false }));
 const Combo = mongoose.models.Combo || mongoose.model('Combo', new mongoose.Schema({}, { collection: 'combos', strict: false }));
@@ -239,8 +267,14 @@ router.post('/login', asyncHandler(async (req, res) => {
     const { username, password } = req.body;
     const admin = await Admin.findOne({ username, password }).lean();
     if (admin) {
-        const token = crypto.randomBytes(24).toString('hex');
-        await Admin.updateOne({ _id: admin._id }, { $set: { token } });
+        // Give this login its own token and session record. Do not overwrite
+        // Admin.token, because doing so would log out other devices/browsers.
+        const token = crypto.randomBytes(32).toString('hex');
+        await AdminSession.create({
+            adminId: admin._id,
+            tokenHash: hashAdminToken(token),
+            expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+        });
         res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
         res.header("Access-Control-Allow-Credentials", "true");
         return res.json({ success: true, token });
@@ -265,13 +299,30 @@ router.get('/settings.js', (req, res) => {
 // ----------------------- Middleware: Protect All Other Admin Routes -----------------------
 async function verifyAdminToken(req, res, next) {
     const token = req.headers['x-admin-token'];
-    // --------- UPDATED: Accept token from users collection for admin user as well ---------
-    let admin = await Admin.findOne({ token }).lean();
-    if (!admin) {
+
+    if (token) {
+        // New multi-session authentication: every login has its own token hash.
+        const session = await AdminSession.findOne({
+            tokenHash: hashAdminToken(token),
+            expiresAt: { $gt: new Date() }
+        }).lean();
+
+        if (session) {
+            req.adminId = session.adminId;
+            req.adminSessionId = session._id;
+            return next();
+        }
+    }
+
+    // Backward compatibility: continue accepting existing tokens already
+    // stored on the Admin or admin User record during the transition.
+    let admin = token ? await Admin.findOne({ token }).lean() : null;
+    if (!admin && token) {
         admin = await User.findOne({ username: "admin", token }).lean();
     }
     if (token && admin) return next();
-    console.warn('verifyAdminToken: unauthorized request, x-admin-token=', token);
+
+    console.warn('verifyAdminToken: unauthorized request');
     return res.status(403).json({ success: false, message: 'Unauthorized' });
 }
 router.use((req, res, next) => {
@@ -566,8 +617,7 @@ router.post('/settings', asyncHandler(async (req, res) => {
             updateDoc.whoCanAccessDuringClose = updates.allowList.split(',').map(u => u.trim()).filter(Boolean);
         } else {
             updateDoc.whoCanAccessDuringClose = [];
-        }
-    } else if (updates.whoCanAccessDuringClose !== undefined) {
+        }    } else if (updates.whoCanAccessDuringClose !== undefined) {
         if (Array.isArray(updates.whoCanAccessDuringClose)) {
             updateDoc.whoCanAccessDuringClose = updates.whoCanAccessDuringClose.map(u => String(u || '').trim()).filter(Boolean);
         } else if (typeof updates.whoCanAccessDuringClose === 'string') {
@@ -946,8 +996,7 @@ router.get('/transactions/:id', asyncHandler(async (req, res) => {
 router.get('/withdrawals', asyncHandler(async (_, res) => {
     const withdrawals = await Withdrawal.find({}).lean();
     res.json(withdrawals);
-}));
-router.put('/withdrawals/:id', asyncHandler(async (req, res) => {
+}));router.put('/withdrawals/:id', asyncHandler(async (req, res) => {
     const { id } = req.params;
     const updates = req.body;
     const withdrawal = await Withdrawal.findByIdAndUpdate(id, updates, { new: true }).lean();
